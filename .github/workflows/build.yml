@@ -1,0 +1,107 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      # Maven Central answers GitHub's shared runner IPs with HTTP 429 (Too Many Requests).
+      # This init script takes downloads from Google's Maven Central mirror first and
+      # from Maven Central itself only for what the mirror does not have yet.
+      - name: Use Google's Maven Central mirror
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/maven_central_mirror.gradle <<'EOF'
+          def central = ~/^https:\/\/(repo\.maven\.apache\.org|repo1\.maven\.org)\/maven2\/?/
+          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def fallback = 'mavenCentralBehindMirror'
+
+          def addFallback = { RepositoryHandler repositories ->
+              repositories.maven {
+                  name = fallback
+                  url = 'https://repo.maven.apache.org/maven2/'
+              }
+          }
+
+          def toMirror = { RepositoryHandler repositories ->
+              def hasFallback = false
+              // all, not configureEach: a configureEach action may not add or move a repository.
+              repositories.all { repository ->
+                  if (repository.name == fallback) {
+                      return
+                  }
+                  if (repository instanceof MavenArtifactRepository) {
+                      def url = repository.url.toString()
+                      if (url =~ central) {
+                          // In place, so the order of the repositories stays.
+                          repository.url = url.replaceFirst(central, mirror)
+                          if (!hasFallback) {
+                              hasFallback = true
+                              addFallback(repositories)
+                              return
+                          }
+                      }
+                  }
+                  // Keep Maven Central last when the build adds a repository later.
+                  def last = repositories.findByName(fallback)
+                  if (hasFallback && !repositories.last().is(last)) {
+                      repositories.remove(last)
+                      repositories.add(last)
+                  }
+              }
+          }
+
+          beforeSettings { settings ->
+              toMirror(settings.buildscript.repositories)
+              toMirror(settings.pluginManagement.repositories)
+              toMirror(settings.dependencyResolutionManagement.repositories)
+          }
+
+          settingsEvaluated { settings ->
+              // A build without plugin repositories goes to the Gradle Plugin Portal,
+              // which redirects to Maven Central whatever it does not host itself.
+              if (settings.pluginManagement.repositories.isEmpty()) {
+                  settings.pluginManagement.repositories { repositories ->
+                      maven { url = mirror }
+                      addFallback(repositories)
+                      gradlePluginPortal()
+                  }
+              }
+          }
+
+          allprojects { project ->
+              toMirror(project.buildscript.repositories)
+              toMirror(project.repositories)
+          }
+          EOF
+
+      # No Gradle wrapper is committed, so this action installs Gradle itself.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.8.0
+
+      - name: Build
+        run: gradle build --stacktrace
+
+      # build/libs holds the mod jar plus a -sources jar; only the mod jar is the real mod.
+      - name: Upload the mod jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: webdisplays-jar
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar
