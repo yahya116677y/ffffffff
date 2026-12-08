@@ -1,0 +1,18 @@
+# Gradle
+.gradle/
+build/
+out/
+run/
+
+# IDEs
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.eclipse/
+*.launch
+
+# OS
+.DS_Store
+Thumbs.db
